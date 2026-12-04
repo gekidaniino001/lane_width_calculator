@@ -1,7 +1,27 @@
 #include "lane_width_calculator/node.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
 namespace lane_width_calculator
 {
+
+namespace
+{
+// findCurrentLanelets()でR-treeを引くときに、車両位置の周りへ広げる幅[m]。
+// 境界ちょうどの点が浮動小数点の誤差で候補から漏れないようにするための余裕で、
+// 候補が増えても最後にlanelet::geometry::inside()で判定するので結果は変わらない。
+constexpr double kCurrentLaneletSearchMargin = 0.01;
+}  // namespace
+
+// return the lateral offset from the boundary line (すでにPoint配列に変換済みの場合)
+// value is positive if the vehicle is on the right side of the boundary line
+double calcLateralOffset(
+  const std::vector<geometry_msgs::msg::Point> & boundary_path, const geometry_msgs::msg::Pose & search_pose)
+{
+  return motion_utils::calcLateralOffset(boundary_path, search_pose.position);
+}
 
 // return the lateral offset from the boundary line
 // value is positive if the vehicle is on the right side of the boundary line
@@ -15,7 +35,7 @@ double calcLateralOffset(
     boundary_path[i] = tier4_autoware_utils::createPoint(x, y, 0.0);
   }
 
-  return motion_utils::calcLateralOffset(boundary_path, search_pose.position);
+  return calcLateralOffset(boundary_path, search_pose);
 }
 
 geometry_msgs::msg::Pose calcPoseFromRelativeOffset(
@@ -124,10 +144,104 @@ void CalculatorNode::mapCallback(const HADMapBin::ConstSharedPtr msg)
   RCLCPP_INFO(get_logger(), "[lane width calculator]: Map is loaded");
 
   const_lanelets_.clear();
+  boundary_path_cache_.clear();
+  lanelet_index_by_id_.clear();
   for (auto l : lanelet_map_ptr_->laneletLayer) {
+    // const_lanelets_内の位置(findCurrentLanelets()で結果をこの並びに揃えるために使う)
+    lanelet_index_by_id_.emplace(l.id(), const_lanelets_.size());
     const_lanelets_.push_back(l);
+
+    // leftBound2d/rightBound2dのPoint変換はmap読み込み時に1回だけ行い、
+    // 毎odomコールバックでの再変換を避ける(calcLeftOrRightOffsetsCached参照)
+    BoundaryPaths boundary_paths;
+    const lanelet::ConstLineString2d left_bound = l.leftBound2d();
+    boundary_paths.left.resize(left_bound.size());
+    for (size_t i = 0; i < left_bound.size(); ++i) {
+      boundary_paths.left[i] =
+        tier4_autoware_utils::createPoint(left_bound[i].x(), left_bound[i].y(), 0.0);
+    }
+    const lanelet::ConstLineString2d right_bound = l.rightBound2d();
+    boundary_paths.right.resize(right_bound.size());
+    for (size_t i = 0; i < right_bound.size(); ++i) {
+      boundary_paths.right[i] =
+        tier4_autoware_utils::createPoint(right_bound[i].x(), right_bound[i].y(), 0.0);
+    }
+    boundary_path_cache_.emplace(l.id(), std::move(boundary_paths));
   }
   map_loaded_ = true;
+}
+
+// キャッシュ済みのleft/right境界線(BoundaryPaths)を使って左右オフセットを計算する。
+// calcLeftOrRightOffsetsInOneLane()と異なり、boundary_line->vector<Point>の変換を
+// 毎回行わずに済む(mapCallbackで変換済みのものを使い回す)。
+std::array<double, 2> CalculatorNode::calcLeftOrRightOffsetsCached(
+  const lanelet::ConstLanelet & lanelet, const geometry_msgs::msg::Pose & search_pose)
+{
+  const auto it = boundary_path_cache_.find(lanelet.id());
+  if (it == boundary_path_cache_.end()) {
+    // キャッシュに無い場合(通常は発生しない)は従来通りその場で変換して計算する
+    RCLCPP_WARN_ONCE(
+      get_logger(), "boundary_path_cache_ has no entry for lanelet id %ld. Falling back.",
+      lanelet.id());
+    return calcLeftOrRightOffsetsInOneLane(lanelet, search_pose);
+  }
+  const double left_offset = calcLateralOffset(it->second.left, search_pose);
+  const double right_offset = calcLateralOffset(it->second.right, search_pose);
+  return {left_offset, right_offset};
+}
+
+// search_poseを含むlaneletを求める。結果はlanelet::utils::query::getCurrentLanelets(const_lanelets_, ...)と
+// 要素も順序も同じになる(順序はconst_lanelets_の並び。front()を基準にしたオフセット計算や
+// publishする配列の順を変えないため)。
+// getCurrentLanelets()は地図の全laneletについてポリゴンを作って内外判定するので重い
+// (1257 laneletの地図で1回約0.35ms)。ここでは地図のR-tree(laneletLayer.search)で、
+// バウンディングボックスが車両位置を含むlaneletだけに絞ってから、同じ判定(lanelet::geometry::inside)を行う。
+// current_lanelets は最初にclearする(getCurrentLanelets()と違い、呼び出し側でclearしなくてよい)。
+bool CalculatorNode::findCurrentLanelets(
+  const geometry_msgs::msg::Pose & search_pose, lanelet::ConstLanelets * current_lanelets) const
+{
+  current_lanelets->clear();
+  if (!lanelet_map_ptr_) {
+    return false;
+  }
+  if (!std::isfinite(search_pose.position.x) || !std::isfinite(search_pose.position.y)) {
+    // NaN/無限大の位置ではR-treeの検索に頼らず、従来の線形走査と同じ結果を返す
+    return lanelet::utils::query::getCurrentLanelets(const_lanelets_, search_pose, current_lanelets);
+  }
+
+  const lanelet::BasicPoint2d search_point(search_pose.position.x, search_pose.position.y);
+  const lanelet::BasicPoint2d margin(kCurrentLaneletSearchMargin, kCurrentLaneletSearchMargin);
+  const lanelet::BasicPoint2d search_min = search_point - margin;
+  const lanelet::BasicPoint2d search_max = search_point + margin;
+  const lanelet::LaneletMap & map = *lanelet_map_ptr_;
+  const auto candidates = map.laneletLayer.search(lanelet::BoundingBox2d(search_min, search_max));
+
+  // (const_lanelets_内の位置, lanelet)
+  std::vector<std::pair<size_t, lanelet::ConstLanelet>> found;
+  for (const auto & llt : candidates) {
+    if (!lanelet::geometry::inside(llt, search_point)) {
+      continue;
+    }
+    const auto it = lanelet_index_by_id_.find(llt.id());
+    if (it == lanelet_index_by_id_.end()) {
+      // lanelet_index_by_id_はconst_lanelets_と同時に作るので通常は起きない。念のため従来の線形走査に戻す
+      RCLCPP_WARN_ONCE(
+        get_logger(), "lanelet id %ld is not in lanelet_index_by_id_. Falling back to linear search.",
+        llt.id());
+      current_lanelets->clear();
+      return lanelet::utils::query::getCurrentLanelets(const_lanelets_, search_pose, current_lanelets);
+    }
+    found.emplace_back(it->second, llt);
+  }
+
+  std::sort(found.begin(), found.end(), [](const auto & a, const auto & b) {
+    return a.first < b.first;
+  });
+  current_lanelets->reserve(found.size());
+  for (const auto & index_and_lanelet : found) {
+    current_lanelets->push_back(index_and_lanelet.second);
+  }
+  return !current_lanelets->empty();
 }
 
 // pose callback is not used if use_odom_ is true
@@ -139,17 +253,16 @@ void CalculatorNode::poseCallback(const PoseStamped::ConstSharedPtr msg)
   }
 
   geometry_msgs::msg::Pose query_pose = msg->pose;
-  const auto all_lanelets = lanelet::utils::query::laneletLayer(lanelet_map_ptr_);
 
   lanelet::ConstLanelets current_lanelets;
   std::cout << "pose cb" << std::endl;
-  if (lanelet::utils::query::getCurrentLanelets(const_lanelets_, query_pose, &current_lanelets)) {
+  if (findCurrentLanelets(query_pose, &current_lanelets)) {
     // do something
     updateVehiclePoses(query_pose);
 
 
 
-    calcLeftOrRightOffsetsInOneLane(current_lanelets.front(), query_pose);
+    calcLeftOrRightOffsetsCached(current_lanelets.front(), query_pose);
   }
 }
 
@@ -161,16 +274,22 @@ void CalculatorNode::odomCallback(const Odometry::ConstSharedPtr msg)
   }
 
   geometry_msgs::msg::Pose query_pose = msg->pose.pose;
-  const auto all_lanelets = lanelet::utils::query::laneletLayer(lanelet_map_ptr_);
-  lanelet::ConstLanelets current_lanelets;
   updateVehiclePoses(query_pose);
+
+  // 車両位置を含むlaneletは1tickにつき1回だけ求め、
+  // vehicleIsInsideLane/checkLaneStatus/publishBBOX/appendToCSV で使い回す。
+  // findCurrentLanelets()は最初に結果をclearするので、メンバ変数を使い回しても要素は積み上がらない
+  // (query::getCurrentLanelets()はclearしないので、直接使う場合は呼び出し前のclear()が必須)。
+  has_current_lanelets_by_pose_ = findCurrentLanelets(query_pose, &current_lanelets_by_pose_);
+
   vehicleIsInsideLane();
   diagnostics_updater_.force_update();
-  if (lanelet::utils::query::getCurrentLanelets(const_lanelets_, query_pose, &current_lanelets)) {
+  if (has_current_lanelets_by_pose_) {
+    const auto & current_lanelets = current_lanelets_by_pose_;
 
     // Publish current lanelet IDs as an int32 multi array
     std_msgs::msg::Int32MultiArray msg_ids;
-    
+
 
     msg_ids.data.reserve(current_lanelets.size());
     for (const auto& lanelet : current_lanelets) {
@@ -180,7 +299,7 @@ void CalculatorNode::odomCallback(const Odometry::ConstSharedPtr msg)
 
     // calc left/right lateral offsets for each pose
     for(auto & pose_pair: position_pose_map_){
-      position_offset_map_[pose_pair.first] = calcLeftOrRightOffsetsInOneLane(current_lanelets.front(), pose_pair.second);
+      position_offset_map_[pose_pair.first] = calcLeftOrRightOffsetsCached(current_lanelets.front(), pose_pair.second);
     }
     // find by angle
     double degrees = 20.0;
@@ -198,11 +317,8 @@ void CalculatorNode::odomCallback(const Odometry::ConstSharedPtr msg)
       if (angle_diff < min_angle) {
         msg_ids_.data.push_back(llt.id());
       }
-      else
-      {
-      }
-      pub_driving_lanelet_id_->publish(msg_ids_);
     }
+    pub_driving_lanelet_id_->publish(msg_ids_);
     // publish visualization marker
     publishBBOX();
     // save to csv
@@ -242,11 +358,10 @@ void CalculatorNode::checkLaneStatus(diagnostic_updater::DiagnosticStatusWrapper
   stat.add("path_lanelet_ids", path_ss.str());
 
   // Add current lanelet IDs where vehicle is
-  geometry_msgs::msg::Pose center_pose = position_pose_map_["center"];
-  lanelet::ConstLanelets current_lanelets;
+  // (odomCallbackで計算済みのcurrent_lanelets_by_pose_を使い回し、再計算しない)
   std::stringstream current_ss;
-  if (lanelet::utils::query::getCurrentLanelets(const_lanelets_, center_pose, &current_lanelets)) {
-    for (const auto& lanelet : current_lanelets) {
+  if (has_current_lanelets_by_pose_) {
+    for (const auto& lanelet : current_lanelets_by_pose_) {
       current_ss << lanelet.id() << " ";
     }
   }
@@ -309,9 +424,8 @@ bool CalculatorNode::vehicleIsInsideLane()
     is_vehicle_inside_lane_ = false;
     return false;
   }
-  geometry_msgs::msg::Pose center_pose = position_pose_map_["center"];
-  lanelet::ConstLanelets current_lanelets;
-  if (!lanelet::utils::query::getCurrentLanelets(const_lanelets_, center_pose, &current_lanelets)) {
+  // odomCallbackで計算済みのcurrent_lanelets_by_pose_を使い回し、再計算しない
+  if (!has_current_lanelets_by_pose_) {
     is_vehicle_inside_lane_ = false;
     return false;
   }
@@ -319,9 +433,9 @@ bool CalculatorNode::vehicleIsInsideLane()
   bool found_matching_lanelet = false;
   bool is_inside_any = false;
   judging_lanelet_id_.clear();  // Reset at the start
-  
+
   // Check each current lanelet
-  for (const auto& lanelet : current_lanelets) {
+  for (const auto& lanelet : current_lanelets_by_pose_) {
     // Skip if this lanelet is not in the current path
     if (current_path_ids_.find(lanelet.id()) == current_path_ids_.end()) {
       continue;
@@ -337,7 +451,7 @@ bool CalculatorNode::vehicleIsInsideLane()
       const auto & pose = pose_pair.second;
       
       // Calculate offsets for this position in this lanelet
-      auto offsets = calcLeftOrRightOffsetsInOneLane(lanelet, pose);
+      auto offsets = calcLeftOrRightOffsetsCached(lanelet, pose);
       const auto left_offset = offsets[0];
       const auto right_offset = offsets[1];
       
@@ -374,7 +488,9 @@ bool CalculatorNode::vehicleIsInsideLane()
 
 void CalculatorNode::publishBBOX()
 {
-  const bool is_inside = vehicleIsInsideLane();
+  // vehicleIsInsideLane()はodomCallback内で既に呼ばれ、is_vehicle_inside_lane_に結果が入っている。
+  // ここで再計算はしない。
+  const bool is_inside = is_vehicle_inside_lane_;
 
   visualization_msgs::msg::Marker marker;
   marker.header.frame_id = "map"; // frame id
@@ -424,7 +540,8 @@ bool CalculatorNode::appendToCSV()
   }
 
   // 3. get if the vehicle is inside lane
-  const bool is_inside = vehicleIsInsideLane();
+  // (vehicleIsInsideLane()はodomCallback内で既に呼ばれているため再計算しない)
+  const bool is_inside = is_vehicle_inside_lane_;
   const int is_inside_int = is_inside ? 1 : 0;
   file_stream_ << is_inside_int << std::endl;
   return true;
